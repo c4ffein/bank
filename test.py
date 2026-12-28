@@ -3,11 +3,12 @@ import os
 import subprocess
 import sys
 import tempfile
+from base64 import b64decode
 from contextlib import contextmanager
 from email.message import Message
 from hashlib import sha256
 from io import BytesIO
-from json import loads
+from json import dumps, loads
 from pathlib import Path
 from unittest import TestCase, addModuleCleanup
 from unittest import main as unittest_main
@@ -29,6 +30,9 @@ from bank import (
     print_unlinked,
     printable,
     read_json,
+    receipt_file_name,
+    rename_receipt,
+    rename_without_overwriting,
     resolve_pins,
     state_lock,
     state_path,
@@ -143,6 +147,32 @@ class ConfigValidationTest(TestCase):
                 account = '{"id": "x", "secret_key": "y"' + more + "}"
                 config = Config('{"certificates": {"qonto": ["cmd"]}, "accounts": [' + account + "]}")
                 self.assertEqual(config.accounts[0].organization_slug, "x")
+
+    def test_anthropic_is_optional_and_validated(self):
+        def config(more):
+            accounts = '"accounts": [{"id": "x", "secret_key": "y"}]'
+            return Config('{"certificates": {"qonto": ["cmd"]}, ' + accounts + more + "}")
+
+        self.assertIsNone(config("").anthropic)
+        self.assertEqual(
+            config(', "anthropic": {"api_key": "sk-ant-x", "certificate": ["cmd", "arg"]}').anthropic,
+            {"api_key": "sk-ant-x", "certificate": ("cmd", "arg")},
+        )
+        for value, message in {
+            '"sk-ant-x"': "'anthropic' must be an object, got str",
+            '{"certificate": ["cmd"]}': "Missing 'anthropic.api_key' field in config",
+            '{"api_key": "sk-ant-x"}': "Missing 'anthropic.certificate' field in config",
+            '{"api_key": "sk\\nX: y", "certificate": ["cmd"]}': (
+                "'anthropic.api_key' must be a non-empty string, without spaces"
+            ),
+            '{"api_key": 1, "certificate": ["cmd"]}': "'anthropic.api_key' must be a non-empty string, without spaces",
+            '{"api_key": "sk-ant-x", "certificate": "hash"}': (
+                "Anthropic certificate must be a command (list of strings), got str"
+            ),
+        }.items():
+            with self.subTest(value=value), self.assertRaises(BankException) as ctx:
+                config(f', "anthropic": {value}')
+            self.assertEqual(str(ctx.exception), message)
 
     def test_multiple_accounts_not_supported(self):
         """Should raise error when multiple accounts are configured"""
@@ -750,8 +780,8 @@ class PaginationTest(StateTestCase):
         self.account.print_transactions()
         line, meta = (self.without_colors(call[0][1 if call[0][0] == "" else 0]) for call in mock_print.call_args_list)
         self.assertTrue(line.isprintable(), repr(line))
-        self.assertEqual(meta, "next_page=None ─ to�[2Jtal=5�[1A�")
-        for shown in ("shop�[2J�", " �[1A�1 ", " 2024�[2K�-"):
+        self.assertEqual(meta, "next_page=None ─ to\ufffd[2Jtal=5\ufffd[1A\ufffd")
+        for shown in ("shop\ufffd[2J\ufffd", " \ufffd[1A\ufffd1 ", " 2024\ufffd[2K\ufffd-"):
             self.assertIn(shown, line)
         self.assertEqual(self.account.get_one_transaction("x-\x1b[1A\n1")["label"], hostile["label"])  # Cached as it is
 
@@ -768,9 +798,9 @@ class PaginationTest(StateTestCase):
         lines = self.without_colors(mock_print.call_args[0][0]).split("\n")
         self.assertEqual(len(lines), 8, lines)  # Title, rule, then one line per key or index: none that a value made
         self.assertTrue(all(line.isprintable() for line in lines), lines)
-        self.assertIn("legal�[2J_name", lines[3])
-        self.assertTrue(lines[3].endswith(" shop�]0;pwned��"))
-        self.assertTrue(lines[7].endswith(" main��[1A"))
+        self.assertIn("legal\ufffd[2J_name", lines[3])
+        self.assertTrue(lines[3].endswith(" shop\ufffd]0;pwned\ufffd\ufffd"))
+        self.assertTrue(lines[7].endswith(" main\ufffd\ufffd[1A"))
 
     @patch("builtins.print")
     @patch("bank.get_body")
@@ -814,18 +844,19 @@ class PaginationTest(StateTestCase):
 
 class PrintableTest(TestCase):
     def test_what_is_printable_is_left_as_it_is(self):
-        for text in ("", "/home/you/Factures 2024/café – hôtel (1).pdf", "日本語 ✓ ─ €"):
+        for text in ("", "/home/you/Factures 2024/café – hôtel (1).pdf", "\u65e5\u672c\u8a9e ✓ ─ \u20ac"):
             self.assertEqual(printable(text), text)
         self.assertEqual(printable(Path("/a/b.pdf")), "/a/b.pdf")
         self.assertEqual(printable(BankException("said")), "said")
 
     def test_what_is_not_printable_is_a_question_mark(self):
         cases = {
-            "a\x1b[2Kb": "a�[2Kb",
-            "a\nb\rc\td": "a�b�c�d",
-            "a\x00b\x07c\x7fd\x9be": "a�b�c�d�e",  # 0x9b: the CSI of the C1 controls, an escape by itself
-            "a\u202eb\u2028c": "a�b�c",  # Right-to-left override, line separator
-            os.fsdecode(b"a\xff\xfeb"): "a��b",
+            "a\x1b[2Kb": "a\ufffd[2Kb",
+            "a\nb\rc\td": "a\ufffdb\ufffdc\ufffdd",
+            # 0x9b: the CSI of the C1 controls, an escape by itself
+            "a\x00b\x07c\x7fd\x9be": "a\ufffdb\ufffdc\ufffdd\ufffde",
+            "a\u202eb\u2028c": "a\ufffdb\ufffdc",  # Right-to-left override, line separator
+            os.fsdecode(b"a\xff\xfeb"): "a\ufffd\ufffdb",
         }
         for text, shown in cases.items():
             with self.subTest(text=text):
@@ -1066,9 +1097,9 @@ class LinksTest(StateTestCase):
 
     def test_file_names_are_printed_without_what_a_terminal_would_obey(self, mock_print):
         names = {
-            "title\x1b]0;pwned\x07\x1b[2K.pdf": "title�]0;pwned��[2K.pdf",  # Escape sequences
-            "line\n0 file(s), 0 linked, 0 not linked.pdf": "line�0 file(s), 0 linked, 0 not linked.pdf",
-            os.fsdecode(b"latin1-\xe9.pdf"): "latin1-�.pdf",  # Not UTF-8: print would raise on it
+            "title\x1b]0;pwned\x07\x1b[2K.pdf": "title\ufffd]0;pwned\ufffd\ufffd[2K.pdf",  # Escape sequences
+            "line\n0 file(s), 0 linked, 0 not linked.pdf": "line\ufffd0 file(s), 0 linked, 0 not linked.pdf",
+            os.fsdecode(b"latin1-\xe9.pdf"): "latin1-\ufffd.pdf",  # Not UTF-8: print would raise on it
         }
         paths = [self.write_file(name, PDF + name.encode(errors="surrogateescape")) for name in names]
         documents = self.home / "documents"
@@ -1121,7 +1152,7 @@ class NetworkErrorTest(StateTestCase):
         cases = {
             b"": "HTTP 500 Internal Server Error",
             b"<Error>\n  <Code>AccessDenied</Code>\x1b[31m\n</Error>": (
-                "HTTP 500 Internal Server Error: <Error> <Code>AccessDenied</Code>�[31m </Error>"
+                "HTTP 500 Internal Server Error: <Error> <Code>AccessDenied</Code>\ufffd[31m </Error>"
             ),
             b'["a list"]': 'HTTP 500 Internal Server Error: ["a list"]',
             b"x" * 5000: "HTTP 500 Internal Server Error: " + "x" * 300,
@@ -1271,9 +1302,9 @@ class ReconcileTest(StateTestCase):
         self.assertEqual(
             printed,
             [
-                f"✓ linked           tion-1 shop�]0;pwned�� {self.documents / 'train�[1A�.pdf'}",
-                "✗ on Qonto only    tion-2 shop�]0;pwned�� attachment att�[2K-hotel",
-                f"✗ not linked       {self.documents / 'meal-�.jpg'}",
+                f"✓ linked           tion-1 shop\ufffd]0;pwned\ufffd\ufffd {self.documents}/train\ufffd[1A\ufffd.pdf",
+                "✗ on Qonto only    tion-2 shop\ufffd]0;pwned\ufffd\ufffd attachment att\ufffd[2K-hotel",
+                f"✗ not linked       {self.documents}/meal-\ufffd.jpg",
                 "2 attachment(s) on Qonto: 1 newly linked, 1 on Qonto only"
                 " ─ 2 local file(s): 1 not linked, 0 linked here only",
             ],
@@ -1440,6 +1471,152 @@ class ReconcileTest(StateTestCase):
                 self.assertEqual(self.table_path.read_text(), content)
 
 
+@patch("builtins.print")
+class RenameTest(StateTestCase):
+    FIELDS = {"date": "2026-12-28", "amount": "23.50", "currency": "EUR", "description": "lunch_chez_paul"}
+    NAME = "2026-12-28_23.50_lunch_chez_paul"
+
+    def rename(self, path, answer="y", fields=None, response=None):
+        """Rename a file with what Claude and the user answer: returns the exit code"""
+        if response is None:
+            text = {"type": "text", "text": dumps({**self.FIELDS, **(fields or {})})}
+            response = {"stop_reason": "end_turn", "content": [{"type": "thinking", "thinking": ""}, text]}
+        with (
+            patch("bank.fetch", return_value=("application/json", dumps(response).encode())) as self.mock_fetch,
+            patch("builtins.input", side_effect=[answer]) as self.mock_input,
+        ):
+            return rename_receipt(str(path), "sk-ant-x", ("cmd",))
+
+    def names(self):
+        return sorted(path.name for path in (self.home / "documents").iterdir())
+
+    def test_file_is_renamed_with_the_extension_of_its_content(self, mock_print):
+        for content, extension in ((PDF, "pdf"), (JPG, "jpg"), (PNG, "png")):
+            with self.subTest(extension=extension):
+                path = self.write_file("IMG 4821.JPEG", content)
+                self.assertEqual(self.rename(path), 0)
+                target = path.with_name(f"{self.NAME}.{extension}")
+                self.assertEqual((self.names(), target.read_bytes()), ([target.name], content))
+                target.unlink()
+
+    def test_request(self, mock_print):
+        for content, kind, mimetype in ((PDF, "document", "application/pdf"), (JPG, "image", "image/jpeg")):
+            with self.subTest(kind=kind):
+                self.rename(self.write_file("receipt", content), answer="n")
+                request = self.mock_fetch.call_args.args[0]
+                self.assertEqual(request.full_url, "https://api.anthropic.com/v1/messages")
+                self.assertEqual(request.get_header("X-api-key"), "sk-ant-x")
+                self.assertEqual(self.mock_fetch.call_args.args[1], ("cmd",))
+                body = loads(request.data)
+                block, prompt = body["messages"][0]["content"]
+                self.assertEqual((block["type"], block["source"]["media_type"]), (kind, mimetype))
+                self.assertEqual(b64decode(block["source"]["data"]), content)
+                self.assertIn("Only euros are accepted", prompt["text"])
+                self.assertEqual(body["output_config"]["format"]["type"], "json_schema")
+
+    def test_nothing_is_renamed_without_a_yes(self, mock_print):
+        path = self.write_file("receipt.pdf", PDF)
+        for answer in ("", "n", "what", EOFError(), KeyboardInterrupt()):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.rename(path, answer=answer), 1)
+                self.assertEqual(self.names(), ["receipt.pdf"])
+
+    def test_nothing_is_overwritten(self, mock_print):
+        path = self.write_file("receipt.pdf", PDF)
+        other = self.write_file(f"{self.NAME}.pdf", b"other")
+        with self.assertRaises(BankException) as ctx:
+            self.rename(path)
+        self.assertEqual(str(ctx.exception), f"Already exists, nothing renamed: {other}")
+        self.mock_input.assert_not_called()
+        with self.assertRaises(BankException):  # Created since it was checked
+            rename_without_overwriting(path, other)
+        self.assertEqual((path.read_bytes(), other.read_bytes()), (PDF, b"other"))
+
+    def test_name_is_given_back_when_renaming_fails(self, mock_print):
+        path = self.write_file("receipt.pdf", PDF)
+        with patch("bank.Path.replace", side_effect=OSError("no")), self.assertRaises(BankException):
+            rename_without_overwriting(path, path.with_name("new.pdf"))
+        self.assertEqual(self.names(), ["receipt.pdf"])
+
+    def test_file_that_already_has_the_right_name(self, mock_print):
+        path = self.write_file(f"{self.NAME}.pdf", PDF)
+        self.assertEqual(self.rename(path), 0)
+        self.mock_input.assert_not_called()
+        self.assertEqual(self.names(), [path.name])
+
+    def test_unsupported_file_is_not_sent(self, mock_print):
+        with self.assertRaises(BankException):
+            self.rename(self.write_file("receipt.pdf", b"GIF89a"))
+        self.mock_fetch.assert_not_called()
+
+    def test_what_claude_reads_is_checked(self, mock_print):
+        path = self.write_file("receipt.pdf", PDF)
+        for fields, message in (
+            ({"currency": "USD"}, "Only EUR is supported for now, this file is in USD"),
+            ({"currency": None}, "No currency could be read in this file"),
+            ({"date": None}, "No date could be read in this file"),
+            ({"date": "2026-02-30"}, "Not a valid date: 2026-02-30"),
+            ({"date": "20261228"}, "Not a valid date: 20261228"),
+            ({"date": "2026-W53-1"}, "Not a valid date: 2026-W53-1"),
+            ({"date": "2026-12-28\n"}, "Not a valid date: 2026-12-28\n"),
+            ({"amount": None}, "No amount could be read in this file"),
+            ({"amount": "23,50"}, "Not a valid amount: 23,50"),
+            ({"amount": "23.5"}, "Not a valid amount: 23.5"),
+            ({"amount": "-23.50"}, "Not a valid amount: -23.50"),
+            ({"amount": "0.00"}, "Not a valid amount: 0.00"),
+            ({"amount": "023.50"}, "Not a valid amount: 023.50"),
+            ({"amount": ".50"}, "Not a valid amount: .50"),
+            ({"amount": "2350"}, "Not a valid amount: 2350"),
+            ({"amount": "1.234.50"}, "Not a valid amount: 1.234.50"),
+            ({"amount": "\u0662\u0663.50"}, "Not a valid amount: \u0662\u0663.50"),
+            ({"description": "../.."}, "Not a valid description: ../.."),
+            ({"description": 1}, "Unexpected answer from Claude"),
+        ):
+            with self.subTest(fields=fields), self.assertRaises(BankException) as ctx:
+                self.rename(path, fields=fields)
+            self.assertEqual(str(ctx.exception), message)
+            self.mock_input.assert_not_called()
+        self.assertEqual(self.names(), ["receipt.pdf"])
+
+    def test_description_is_only_letters_digits_and_underscores(self, mock_print):
+        for description in ("taxi", "lunch_chez_paul", "hotel_42", "a" * 60):
+            with self.subTest(description=description):
+                name = receipt_file_name({**self.FIELDS, "description": description}, "pdf")
+                self.assertEqual(name, f"2026-12-28_23.50_{description}.pdf")
+        for description in (
+            "Lunch_chez_paul",
+            "lunch chez paul",
+            "déjeuner",
+            "lunch-paul",
+            "lunch.pdf",
+            "../../etc/passwd",
+            "taxi\x1b[31m",
+            "taxi\n",
+            "taxi\0",
+            "taxi_\u0662",
+            "a" * 61,
+        ):
+            with self.subTest(description=description), self.assertRaises(BankException) as ctx:
+                receipt_file_name({**self.FIELDS, "description": description}, "pdf")
+            self.assertEqual(str(ctx.exception), f"Not a valid description: {description}")
+
+    def test_answer_that_is_not_a_whole_one(self, mock_print):
+        path = self.write_file("receipt.pdf", PDF)
+        text = [{"type": "text", "text": dumps(self.FIELDS)}]
+        for response, message in (
+            ({"stop_reason": "refusal", "content": []}, "Claude did not read this file: refusal"),
+            ({"stop_reason": "max_tokens", "content": text}, "Claude did not read this file: max_tokens"),
+            ({"stop_reason": "end_turn", "content": []}, "Unexpected answer from Claude"),
+            ({"stop_reason": "end_turn", "content": [{"type": "text", "text": "{"}]}, "Unexpected answer from Claude"),
+            ({"stop_reason": "end_turn", "content": [{"type": "text", "text": "[]"}]}, "Unexpected answer from Claude"),
+            ([], "Unexpected answer from Claude"),
+        ):
+            with self.subTest(response=response), self.assertRaises(BankException) as ctx:
+                self.rename(path, response=response)
+            self.assertEqual(str(ctx.exception), message)
+        self.assertEqual(self.names(), ["receipt.pdf"])
+
+
 class CommandLineTest(StateTestCase):
     """What is wrong is said, and is the exit code"""
 
@@ -1464,6 +1641,8 @@ class CommandLineTest(StateTestCase):
             ("justify", "abc"): "Wrong arguments for 'justify'",
             ("justify", "abc", "file.pdf", "forced"): "Wrong arguments for 'justify'",
             ("download",): "Wrong arguments for 'download'",
+            ("rename",): "Wrong arguments for 'rename'",
+            ("rename", "a.pdf", "lunch"): "Wrong arguments for 'rename'",
             ("accounts", "extra"): "Wrong arguments for 'accounts'",
             ("transactions", "no-invoices"): "Unknown parameter for 'transactions': no-invoices",
             ("unlinked",): "'unlinked' needs at least one path",
@@ -1508,6 +1687,11 @@ class CommandLineTest(StateTestCase):
         self.assertEqual(code, 255)
         self.assertIn("No transaction found", output)
 
+    def test_rename_needs_the_anthropic_section(self):
+        code, output = self.run_bank("rename", "receipt.pdf", config=self.CONFIG)
+        self.assertEqual(code, 255)
+        self.assertIn("'rename' needs an 'anthropic' section in the config - see 'bank help config'", output)
+
     def test_file_name_that_is_not_utf8_is_not_a_crash(self):
         self.write_file(os.fsdecode(b"latin1-\xe9.pdf"), PDF)
         self.write_file("line\nbreak.pdf", JPG)
@@ -1515,11 +1699,12 @@ class CommandLineTest(StateTestCase):
         with patch.dict(os.environ, {"PYTHONIOENCODING": "utf-8:strict"}):  # As with a UTF-8 locale that is not C
             code, output = self.run_bank("unlinked", str(documents))
             self.assertEqual(
-                (code, output.splitlines()[:2]), (1, [f"{documents}/latin1-�.pdf", f"{documents}/line�break.pdf"])
+                (code, output.splitlines()[:2]),
+                (1, [f"{documents}/latin1-\ufffd.pdf", f"{documents}/line\ufffdbreak.pdf"]),
             )
             code, output = self.run_bank("unlinked", str(documents / os.fsdecode(b"nowhere-\xe9")))
             self.assertEqual(code, 255)
-            self.assertIn(f"Not a file or a directory: {documents}/nowhere-�  !!", output)
+            self.assertIn(f"Not a file or a directory: {documents}/nowhere-\ufffd  !!", output)
 
     def test_unlinked_is_local(self):
         receipt = self.write_file("receipt.jpg", JPG)
